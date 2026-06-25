@@ -396,8 +396,9 @@ export class InteractiveMode {
 		this.contextMeter = new ContextMeterComponent(this.session);
 		this.actionBar = new ActionBarComponent(() => this.getActionBarState());
 
-		// Load hide thinking block setting
+		// Load display settings
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+		this.toolOutputExpanded = this.settingsManager.getToolOutputExpanded();
 
 		// Register themes from resource loader and initialize
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
@@ -1371,6 +1372,7 @@ export class InteractiveMode {
 		this.contextMeter.setSession(this.session);
 		this.footerDataProvider.setCwd(this.sessionManager.getCwd());
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+		this.setToolsExpanded(this.settingsManager.getToolOutputExpanded());
 		this.ui.setShowHardwareCursor(this.settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
@@ -3356,11 +3358,14 @@ export class InteractiveMode {
 	}
 
 	private toggleToolOutputExpansion(): void {
-		this.setToolsExpanded(!this.toolOutputExpanded);
+		this.setToolsExpanded(!this.toolOutputExpanded, { persist: true });
 	}
 
-	private setToolsExpanded(expanded: boolean): void {
+	private setToolsExpanded(expanded: boolean, options?: { persist?: boolean }): void {
 		this.toolOutputExpanded = expanded;
+		if (options?.persist) {
+			this.settingsManager.setToolOutputExpanded(expanded);
+		}
 		for (const child of this.chatContainer.children) {
 			if (isExpandable(child)) {
 				child.setExpanded(expanded);
@@ -3715,6 +3720,7 @@ export class InteractiveMode {
 					currentTheme: this.settingsManager.getTheme() || "dark",
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
+					toolOutputExpanded: this.toolOutputExpanded,
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
 					treeFilterMode: this.settingsManager.getTreeFilterMode(),
@@ -3787,6 +3793,9 @@ export class InteractiveMode {
 						}
 						this.chatContainer.clear();
 						this.rebuildChatFromMessages();
+					},
+					onToolOutputExpandedChange: (expanded) => {
+						this.setToolsExpanded(expanded, { persist: true });
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
@@ -4602,6 +4611,7 @@ export class InteractiveMode {
 			this.keybindings.reload();
 			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 			this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+			this.setToolsExpanded(this.settingsManager.getToolOutputExpanded());
 			const themeName = this.settingsManager.getTheme();
 			const themeResult = themeName ? setTheme(themeName, true) : { success: true };
 			if (!themeResult.success) {
