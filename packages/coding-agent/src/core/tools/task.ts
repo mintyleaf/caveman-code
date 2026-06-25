@@ -13,9 +13,9 @@
  */
 
 import { spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import {
 	autoCleanupWorktree,
 	type CreateWorktreeResult,
@@ -30,6 +30,7 @@ import {
 } from "@juliusbrussee/caveman-agent";
 import { Text } from "@juliusbrussee/caveman-tui";
 import { type Static, Type } from "@sinclair/typebox";
+import { resolveCurrentCaveInvocation } from "../../utils/cave-invocation.js";
 import {
 	filterAgentsByMcpAvailability,
 	findAgentDef,
@@ -46,6 +47,94 @@ import {
 } from "../subagent-registry.js";
 
 const MAX_CONCURRENCY = 4;
+const SUBAGENT_HEARTBEAT_MS = 30_000;
+const DEFAULT_SUBAGENT_IDLE_TIMEOUT_MS = 180_000;
+const SUBAGENT_IDLE_TIMEOUT_ENV = "CAVE_SUBAGENT_IDLE_TIMEOUT_MS";
+const SUBAGENT_PROGRESS_DETAIL_LIMIT = 140;
+const SUBAGENT_RECENT_EVENT_LIMIT = 20;
+const SUBAGENT_EVENT_SNIPPET_LIMIT = 600;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function oneLine(value: string): string {
+	return value.replace(/\s+/g, " ").trim();
+}
+
+function truncateProgressDetail(value: string): string {
+	const text = oneLine(value);
+	return text.length > SUBAGENT_PROGRESS_DETAIL_LIMIT ? `${text.slice(0, SUBAGENT_PROGRESS_DETAIL_LIMIT - 1)}…` : text;
+}
+
+function stringField(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+	for (const key of keys) {
+		const value = record[key];
+		if (typeof value === "string" && value.trim()) return value;
+	}
+	return undefined;
+}
+
+function formatElapsed(ms: number): string {
+	const seconds = Math.max(0, Math.floor(ms / 1000));
+	const minutes = Math.floor(seconds / 60);
+	const rest = seconds % 60;
+	return minutes > 0 ? `${minutes}m ${rest}s` : `${rest}s`;
+}
+
+function formatSubagentToolDetail(toolName: string, args: unknown): string {
+	if (!isRecord(args)) return toolName;
+	const path = stringField(args, ["path", "file", "filePath", "file_path", "target"]);
+	const command = stringField(args, ["command", "cmd"]);
+	const query = stringField(args, ["query", "pattern", "search", "glob", "url"]);
+	const agent = stringField(args, ["agent"]);
+	const task = stringField(args, ["task", "prompt"]);
+	if (toolName === "bash" && command) return truncateProgressDetail(`${toolName} ${command}`);
+	if (agent && task) return truncateProgressDetail(`${toolName} ${agent}: ${task}`);
+	const detail = path ?? command ?? query ?? agent ?? task;
+	return detail ? truncateProgressDetail(`${toolName} ${detail}`) : toolName;
+}
+
+function getSubagentIdleTimeoutMs(): number {
+	const raw = process.env[SUBAGENT_IDLE_TIMEOUT_ENV];
+	if (!raw) return DEFAULT_SUBAGENT_IDLE_TIMEOUT_MS;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SUBAGENT_IDLE_TIMEOUT_MS;
+}
+
+function pushRecentEvent(events: string[], event: string): void {
+	events.push(truncateProgressDetail(event));
+	if (events.length > SUBAGENT_RECENT_EVENT_LIMIT) {
+		events.splice(0, events.length - SUBAGENT_RECENT_EVENT_LIMIT);
+	}
+}
+
+function truncateEventSnippet(value: string): string {
+	const text = oneLine(value);
+	return text.length > SUBAGENT_EVENT_SNIPPET_LIMIT ? `${text.slice(0, SUBAGENT_EVENT_SNIPPET_LIMIT - 1)}…` : text;
+}
+
+function textFromContent(content: unknown): string | undefined {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	const parts: string[] = [];
+	for (const part of content) {
+		if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
+			parts.push(part.text);
+		}
+	}
+	return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+function textFromMessage(message: unknown): string | undefined {
+	if (!isRecord(message)) return undefined;
+	return textFromContent(message.content);
+}
+
+function textFromToolResult(result: unknown): string | undefined {
+	if (!isRecord(result)) return undefined;
+	return textFromContent(result.content);
+}
 
 /**
  * Hard cap on subagent recursion depth. Tracked via the `CAVE_SUBAGENT_DEPTH`
@@ -168,6 +257,8 @@ interface SpawnResult {
 	stdout: string;
 	stderr: string;
 	finalText: string;
+	outputFile?: string;
+	timedOut?: boolean;
 }
 
 /**
@@ -178,16 +269,8 @@ interface SpawnResult {
  */
 function resolveCaveInvocation(args: string[], caveBin?: string): { command: string; args: string[] } {
 	if (caveBin) return { command: caveBin, args };
-	const currentScript = process.argv[1];
-	if (currentScript && existsSync(currentScript)) {
-		return { command: process.execPath, args: [currentScript, ...args] };
-	}
-	const execName = basename(process.execPath).toLowerCase();
-	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-	if (!isGenericRuntime) {
-		return { command: process.execPath, args };
-	}
-	return { command: "cave", args };
+	const invocation = resolveCurrentCaveInvocation();
+	return { command: invocation.command, args: [...invocation.argsPrefix, ...args] };
 }
 
 /**
@@ -247,6 +330,16 @@ async function spawnSubagent(opts: SpawnOptions): Promise<SpawnResult> {
 		childEnv.CAVE_OMIT_CLAUDE_MD = "1";
 	}
 
+	const subagentId = opts.subagentId ?? opts.agent.name;
+	childEnv.CAVE_SUBAGENT_NAME = opts.agent.name;
+	childEnv.CAVE_SUBAGENT_ID = subagentId;
+	const outputFile = getTaskOutputPath(subagentId);
+	const out = createWriteStream(outputFile, { flags: "w", mode: 0o600 });
+	let timedOut = false;
+	let timedOutAfterFinal = false;
+	let timeoutSummary: string | undefined;
+	const idleTimeoutMs = getSubagentIdleTimeoutMs();
+
 	const exitCode = await new Promise<number>((resolve) => {
 		const child = spawner(invocation.command, invocation.args, {
 			cwd: opts.cwd,
@@ -254,8 +347,15 @@ async function spawnSubagent(opts: SpawnOptions): Promise<SpawnResult> {
 			stdio: ["ignore", "pipe", "pipe"],
 			env: childEnv,
 		});
+		let settled = false;
 		let buf = "";
-		const subagentId = opts.subagentId ?? opts.agent.name;
+		const startedAt = Date.now();
+		let lastChildEventAt = startedAt;
+		let lastToolDetail: string | undefined;
+		let partialAssistantText: string | undefined;
+		let finalAssistantEndedAt: number | undefined;
+		let sawFinalTurnEnd = false;
+		const recentEvents: string[] = [];
 		const emitProgress = (phase: SubagentProgressEvent["phase"], detail?: string) => {
 			opts.onProgress?.({
 				subagentName: opts.agent.name,
@@ -264,69 +364,188 @@ async function spawnSubagent(opts: SpawnOptions): Promise<SpawnResult> {
 				detail,
 			});
 		};
-		emitProgress("started", opts.task.slice(0, 80));
+		const writeOutput = (text: string) => {
+			if (!out.writableEnded) out.write(text);
+		};
+		const stopHeartbeat = () => clearInterval(heartbeat);
+		const finish = (code: number, phase: SubagentProgressEvent["phase"], detail: string) => {
+			if (settled) return;
+			settled = true;
+			stopHeartbeat();
+			if (buf.trim()) flushLine(buf);
+			if (!out.writableEnded) out.end();
+			emitProgress(phase, detail);
+			resolve(code);
+		};
+		const killChild = () => {
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				/* ignore */
+			}
+			setTimeout(() => {
+				try {
+					if (!child.killed) child.kill("SIGKILL");
+				} catch {
+					/* ignore */
+				}
+			}, 5000).unref?.();
+		};
+		const buildTimeoutSummary = (now: number): string => {
+			const lines = [
+				`Subagent "${opts.agent.name}" timed out after ${formatElapsed(now - startedAt)}.`,
+				`Reason: no child event for ${formatElapsed(now - lastChildEventAt)} (idle timeout ${formatElapsed(idleTimeoutMs)}).`,
+				`Last tool: ${lastToolDetail ?? "none"}`,
+				`cwd: ${opts.cwd}`,
+				`pid: ${child.pid ?? "unknown"}`,
+				`stdout bytes: ${stdout.length}`,
+				`stderr bytes: ${stderr.length}`,
+				`outputFile: ${outputFile}`,
+			];
+			if (finalText) {
+				lines.push("", "Final assistant text captured; returning final output despite child shutdown timeout.");
+			} else if (partialAssistantText) {
+				lines.push("", "Partial assistant text:", truncateEventSnippet(partialAssistantText));
+			}
+			if (recentEvents.length > 0) {
+				lines.push("", "Recent child events:", ...recentEvents.map((event) => `- ${event}`));
+			}
+			if (stderr.trim()) {
+				lines.push("", "stderr tail:", truncateEventSnippet(stderr.slice(-SUBAGENT_EVENT_SNIPPET_LIMIT)));
+			}
+			lines.push("", "Use the read tool on outputFile to inspect raw child JSONL/stdout.");
+			return lines.join("\n");
+		};
+		const heartbeat = setInterval(() => {
+			const now = Date.now();
+			const idleMs = now - lastChildEventAt;
+			const lastTool = lastToolDetail ? `; last ${lastToolDetail}` : "";
+			const finalWait = finalText
+				? `; final response streamed${sawFinalTurnEnd ? " + turn ended" : ""}; waiting for child exit`
+				: "";
+			const timeoutHint =
+				idleTimeoutMs > 0 ? `; timeout in ${formatElapsed(Math.max(0, idleTimeoutMs - idleMs))}` : "";
+			emitProgress(
+				"tool",
+				`still running ${formatElapsed(now - startedAt)}; no child event ${formatElapsed(idleMs)}${timeoutHint}${finalWait}; pid ${child.pid ?? "?"}; stdout ${stdout.length}B stderr ${stderr.length}B${lastTool}; log ${outputFile}`,
+			);
+			if (idleTimeoutMs > 0 && idleMs >= idleTimeoutMs) {
+				timedOut = true;
+				timedOutAfterFinal = !!finalText;
+				timeoutSummary = buildTimeoutSummary(now);
+				killChild();
+				if (timedOutAfterFinal) {
+					finish(0, "completed", `final response streamed; child idle timeout ${formatElapsed(idleMs)}`);
+				} else {
+					finish(
+						124,
+						"failed",
+						`idle timeout ${formatElapsed(idleMs)}; last ${lastToolDetail ?? "event unknown"}`,
+					);
+				}
+			}
+		}, SUBAGENT_HEARTBEAT_MS);
+		heartbeat.unref?.();
+		emitProgress("started", `${opts.task.slice(0, 80)}; log ${outputFile}`);
 		const flushLine = (line: string) => {
 			if (!line.trim()) return;
 			try {
-				const event = JSON.parse(line);
+				const event = JSON.parse(line) as unknown;
+				if (!isRecord(event)) return;
+				lastChildEventAt = Date.now();
 				if (event.type === "tool_execution_start" && typeof event.toolName === "string") {
-					emitProgress("tool", event.toolName);
-				} else if (event.type === "message_end" && event.message?.role === "assistant") {
-					const content = event.message.content;
-					if (Array.isArray(content)) {
-						for (const part of content) {
-							if (part?.type === "text" && typeof part.text === "string") {
-								finalText = part.text;
-							}
-						}
-					}
+					lastToolDetail = formatSubagentToolDetail(event.toolName, event.args);
+					pushRecentEvent(recentEvents, `start ${lastToolDetail}`);
+					emitProgress("tool", lastToolDetail);
+				} else if (event.type === "tool_execution_end" && typeof event.toolName === "string") {
+					const detail = formatSubagentToolDetail(event.toolName, event.args);
+					const resultText = textFromToolResult(event.result);
+					pushRecentEvent(
+						recentEvents,
+						resultText ? `end ${detail}: ${truncateEventSnippet(resultText)}` : `end ${detail}`,
+					);
+				} else if (event.type === "tool_execution_update" && typeof event.toolName === "string") {
+					const resultText = textFromToolResult(event.partialResult);
+					if (resultText)
+						pushRecentEvent(recentEvents, `update ${event.toolName}: ${truncateEventSnippet(resultText)}`);
+				} else if (
+					event.type === "message_update" &&
+					isRecord(event.message) &&
+					event.message.role === "assistant"
+				) {
+					partialAssistantText = textFromMessage(event.message) ?? partialAssistantText;
+				} else if (event.type === "message_end" && isRecord(event.message) && event.message.role === "assistant") {
+					finalText = textFromMessage(event.message) ?? finalText;
+					partialAssistantText = finalText || partialAssistantText;
+					finalAssistantEndedAt = Date.now();
+					pushRecentEvent(recentEvents, "final assistant message_end");
 					if (typeof finalText === "string" && finalText.length > 0) {
 						emitProgress("message", finalText.slice(0, 80));
 					}
+				} else if (event.type === "turn_end") {
+					if (finalAssistantEndedAt !== undefined) {
+						sawFinalTurnEnd = true;
+						pushRecentEvent(recentEvents, "final turn_end");
+						emitProgress("message", "final response streamed; waiting for child exit");
+					}
+				} else if (event.type === "agent_end") {
+					pushRecentEvent(recentEvents, "agent_end");
+					finish(0, "completed", "agent_end");
+					setTimeout(() => {
+						try {
+							if (!child.killed) child.kill("SIGTERM");
+						} catch {
+							/* ignore */
+						}
+					}, 1000).unref?.();
 				}
 			} catch {
 				/* ignore non-JSON line */
 			}
 		};
 		child.stdout?.on("data", (chunk: Buffer) => {
+			if (settled) return;
 			const s = chunk.toString("utf-8");
 			stdout += s;
+			writeOutput(s);
 			buf += s;
 			const lines = buf.split("\n");
 			buf = lines.pop() ?? "";
 			for (const ln of lines) flushLine(ln);
 		});
 		child.stderr?.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf-8");
+			if (settled) return;
+			const text = chunk.toString("utf-8");
+			stderr += text;
+			for (const line of text.split("\n")) {
+				if (line.length > 0) writeOutput(`stderr: ${line}\n`);
+			}
 		});
 		child.on("close", (code: number | null) => {
-			if (buf.trim()) flushLine(buf);
-			emitProgress(code === 0 || code === null ? "completed" : "failed", `exit ${code ?? 0}`);
-			resolve(code ?? 0);
+			finish(code ?? 0, code === 0 || code === null ? "completed" : "failed", `exit ${code ?? 0}`);
 		});
 		child.on("error", () => {
-			emitProgress("failed", "spawn error");
-			resolve(1);
+			finish(1, "failed", "spawn error");
 		});
 		if (opts.signal) {
-			const kill = () => {
-				try {
-					child.kill("SIGTERM");
-				} catch {
-					/* ignore */
+			const abort = () => {
+				killChild();
+				if (finalText) {
+					finish(0, "completed", "aborted after final response streamed");
+				} else {
+					finish(1, "failed", "aborted");
 				}
-				setTimeout(() => {
-					try {
-						if (!child.killed) child.kill("SIGKILL");
-					} catch {
-						/* ignore */
-					}
-				}, 5000);
 			};
-			if (opts.signal.aborted) kill();
-			else opts.signal.addEventListener("abort", kill, { once: true });
+			if (opts.signal.aborted) abort();
+			else opts.signal.addEventListener("abort", abort, { once: true });
 		}
 	});
+
+	if (timedOut && !finalText) {
+		finalText = timeoutSummary ?? `Subagent "${opts.agent.name}" timed out.`;
+	} else if (timedOutAfterFinal && timeoutSummary) {
+		stderr = stderr ? `${stderr}\n${timeoutSummary}` : timeoutSummary;
+	}
 
 	if (promptPath) {
 		try {
@@ -343,7 +562,7 @@ async function spawnSubagent(opts: SpawnOptions): Promise<SpawnResult> {
 		}
 	}
 
-	return { exitCode, stdout, stderr, finalText };
+	return { exitCode, stdout, stderr, finalText, outputFile, timedOut };
 }
 
 // ─── Background (async) subagent dispatch ────────────────────────────────
@@ -400,6 +619,8 @@ function spawnSubagentBackground(opts: SpawnBackgroundOptions): {
 		...process.env,
 		...(opts.envOverrides ?? {}),
 		[SUBAGENT_DEPTH_ENV]: String(childDepth),
+		CAVE_SUBAGENT_NAME: opts.agent.name,
+		CAVE_SUBAGENT_ID: subagentId,
 	};
 	if (opts.agent.omitClaudeMd === true) childEnv.CAVE_OMIT_CLAUDE_MD = "1";
 
@@ -609,7 +830,9 @@ async function runOne(
 		exitCode: validationError ? 2 : spawnRes.exitCode,
 		error:
 			validationError ??
-			(spawnRes.exitCode !== 0 ? spawnRes.stderr.trim() || `exit ${spawnRes.exitCode}` : undefined),
+			(spawnRes.exitCode !== 0
+				? spawnRes.finalText || spawnRes.stderr.trim() || `exit ${spawnRes.exitCode}`
+				: undefined),
 		data: parsedData,
 		worktreeDir: wt.worktree?.worktreeDir,
 		branchName: wt.worktree?.branchName,
